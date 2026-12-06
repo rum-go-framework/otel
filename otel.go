@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
@@ -26,34 +28,38 @@ func SetupOTelSDK(ctx context.Context) (shutdown func(context.Context) error, er
 		return nil, errors.New("OTEL_EXPORTER_OTLP_ENDPOINT environment variable is not set")
 	}
 
-	var shutdownFuncs []func(context.Context) error
+	var (
+		shutdownFuncs []func(context.Context) error
+		once          sync.Once
+		shutdownErr   error
+	)
 
-	// shutdown calls cleanup functions registered via shutdownFuncs.
-	// The errors from the calls are joined.
-	// Each registered cleanup will be invoked once.
+	// shutdown is safe for concurrent and repeated calls: cleanup runs once and
+	// every caller gets the same joined error.
 	shutdown = func(ctx context.Context) error {
-		var err error
-		for _, fn := range shutdownFuncs {
-			err = errors.Join(err, fn(ctx))
-		}
-		shutdownFuncs = nil
-		return err
+		once.Do(func() {
+			for _, fn := range shutdownFuncs {
+				shutdownErr = errors.Join(shutdownErr, fn(ctx))
+			}
+		})
+		return shutdownErr
 	}
 
 	// handleErr calls shutdown for cleanup and makes sure that all errors are returned.
+	// The setup ctx may be expired or canceled (that can be why setup failed),
+	// so rollback gets a fresh bounded one.
 	handleErr := func(inErr error) {
-		err = errors.Join(inErr, shutdown(ctx))
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		err = errors.Join(inErr, shutdown(rollbackCtx))
 	}
 
-	otel.SetTextMapPropagator(newPropagator())
-
-	tracerProvider, err := newTracerProvider(ctx)
+	tracerProvider, err := newTracerProviderFn(ctx)
 	if err != nil {
 		handleErr(err)
 		return
 	}
 	shutdownFuncs = append(shutdownFuncs, tracerProvider.Shutdown)
-	otel.SetTracerProvider(tracerProvider)
 
 	meterProvider, err := newMeterProvider(ctx)
 	if err != nil {
@@ -61,18 +67,29 @@ func SetupOTelSDK(ctx context.Context) (shutdown func(context.Context) error, er
 		return
 	}
 	shutdownFuncs = append(shutdownFuncs, meterProvider.Shutdown)
-	otel.SetMeterProvider(meterProvider)
 
-	loggerProvider, err := newLoggerProvider(ctx)
+	loggerProvider, err := newLoggerProviderFn(ctx)
 	if err != nil {
 		handleErr(err)
 		return
 	}
 	shutdownFuncs = append(shutdownFuncs, loggerProvider.Shutdown)
-	global.SetLoggerProvider(loggerProvider)
 
+	// Globals are installed only after every component exists, so a failed
+	// setup never leaves them pointing at providers it already shut down.
+	otel.SetTextMapPropagator(newPropagator())
+	otel.SetTracerProvider(tracerProvider)
+	otel.SetMeterProvider(meterProvider)
+	global.SetLoggerProvider(loggerProvider)
 	return
 }
+
+// Test seams: they let tests make a later component fail after earlier ones
+// were created.
+var (
+	newTracerProviderFn = newTracerProvider
+	newLoggerProviderFn = newLoggerProvider
+)
 
 func newPropagator() propagation.TextMapPropagator {
 	return propagation.NewCompositeTextMapPropagator(

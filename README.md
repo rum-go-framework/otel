@@ -81,13 +81,14 @@ Existing standard library log output requires a separate bridge to reach OTLP.
 Check the setup error before using `shutdown`. An unset or empty shared endpoint
 returns an error and a nil function. If exporter initialization fails, setup
 attempts to clean up providers it already created, joins cleanup errors with the
-setup error, and can leave globals pointing to those providers. Exporters
+setup error, and leaves the globals untouched: they are installed only after
+every provider is created. Exporters
 connect asynchronously, so setup can succeed even if the collector is unreachable.
 
 Call `shutdown` after application work has stopped and spans have ended. It
 attempts to flush and stop all three providers and returns their joined errors.
-Call it from one goroutine. Later sequential calls return nil, even if the first
-call failed. Shutdown leaves the global registrations in place.
+It is safe to call concurrently and repeatedly: cleanup runs once and every
+call returns the same error. Shutdown leaves the global registrations in place.
 
 ## Configuration
 
